@@ -78,11 +78,14 @@ def main() -> None:
         grp = (row[3] or "").strip()
         price = parse_ar_num(row[4])
         contrib = parse_ar_num(row[5])
-        margin = parse_ar_num(row[6])
+        margin_raw = (row[6] or "").strip()
+        margin = parse_ar_num(margin_raw)
+        if "%" not in margin_raw and 0 < margin <= 1.0:
+            margin *= 100.0
         be = parse_ar_num(row[7])
         vel = parse_ar_num(row[11])
         stock_raw = (row[13] if len(row) > 13 else "").strip()
-        stock = int(parse_ar_num(stock_raw)) if stock_raw != "" else None
+        stock = int(parse_ar_num(stock_raw)) if stock_raw and any(c.isdigit() for c in stock_raw) else None
         status = (row[14] if len(row) > 14 else "").strip()
 
         if margin > 0:
