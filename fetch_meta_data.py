@@ -1,6 +1,7 @@
 """Extractor diario de Meta Marketing API + IG/FB Graph API (desde 2026-09-01 hasta hoy)."""
 
 import argparse
+import io
 import json
 import os
 import urllib.error
@@ -162,6 +163,45 @@ def fetch_daily_series(token: str, version: str, since: str, until: str) -> dict
     }
 
 
+def cache_story_thumb(story_id: str, url: str, thumbs_dir: Path) -> str:
+    """Descarga y guarda localmente la miniatura de una Historia para evitar que venza el CDN de Meta."""
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    for ext in (".jpg", ".jpeg", ".webp", ".png"):
+        existing = thumbs_dir / f"{story_id}{ext}"
+        if existing.exists() and existing.stat().st_size > 200:
+            return f"assets/story_thumbs/{existing.name}"
+    if not url or not url.startswith("http"):
+        return url if (url and (BASE_DIR / url).exists()) else ""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if not ctype.startswith("image/"):
+                return ""
+            raw = resp.read(5 * 1024 * 1024)
+            if len(raw) < 200:
+                return ""
+        try:
+            from PIL import Image  # Opcional: comprime si Pillow está instalado
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            im.thumbnail((180, 320))
+            dest = thumbs_dir / f"{story_id}.jpg"
+            im.save(dest, format="JPEG", quality=78, optimize=True)
+            return f"assets/story_thumbs/{dest.name}"
+        except Exception:
+            ext = ".png" if "png" in ctype else (".webp" if "webp" in ctype else ".jpg")
+            dest = thumbs_dir / f"{story_id}{ext}"
+            dest.write_bytes(raw)
+            return f"assets/story_thumbs/{dest.name}"
+    except urllib.error.HTTPError as exc:
+        # URL firmada vencida (403/404/410): limpiar para renderizar fallback elegante sin errores 403
+        if exc.code in (403, 404, 410):
+            return ""
+        return url
+    except Exception:
+        return url
+
+
 def fetch_instagram_organic(token: str, version: str, start: str, end: str) -> dict:
     profile = graph_get(IG_USER_ID, token, version, {"fields": "id,username,followers_count,follows_count,media_count"})
     dt_start = datetime.strptime(start, "%Y-%m-%d")
@@ -233,6 +273,7 @@ def fetch_instagram_organic(token: str, version: str, start: str, end: str) -> d
     # Historias activas (últimas 24h) acumuladas en history/stories_history.json para no perder histórico
     hist_dir = BASE_DIR / "history"
     hist_dir.mkdir(exist_ok=True)
+    thumbs_dir = BASE_DIR / "assets" / "story_thumbs"
     hist_path = hist_dir / "stories_history.json"
     stories_map: dict[str, dict] = {}
     if hist_path.exists():
@@ -261,7 +302,8 @@ def fetch_instagram_organic(token: str, version: str, start: str, end: str) -> d
             except Exception:
                 pass
             prev_s = stories_map.get(sid) or {}
-            thumb = st.get("thumbnail_url") or st.get("media_url") or prev_s.get("thumb") or ""
+            raw_thumb = st.get("thumbnail_url") or st.get("media_url") or prev_s.get("thumb") or ""
+            thumb = cache_story_thumb(sid, raw_thumb, thumbs_dir)
             stories_map[sid] = {
                 "id": sid,
                 "d": (st.get("timestamp") or "")[:10],
@@ -277,6 +319,12 @@ def fetch_instagram_organic(token: str, version: str, start: str, end: str) -> d
             }
     except Exception:
         pass
+
+    # Rescatar localmente cualquier miniatura histórica cuya URL temporal siga vigente
+    for sid, item in stories_map.items():
+        cur_thumb = item.get("thumb") or ""
+        if cur_thumb.startswith("http"):
+            item["thumb"] = cache_story_thumb(sid, cur_thumb, thumbs_dir)
 
     stories_list = sorted(stories_map.values(), key=lambda x: x.get("ts", ""), reverse=True)
     hist_path.write_text(json.dumps(stories_list, indent=2, ensure_ascii=False), encoding="utf-8")

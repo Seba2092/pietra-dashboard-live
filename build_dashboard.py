@@ -100,6 +100,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .tag.ig{background:rgba(225,48,108,.10);color:var(--instagram)}
   .ad-cell{display:flex;align-items:center;gap:9px}
   .thumb{width:38px;height:38px;border-radius:7px;object-fit:cover;border:1px solid var(--line);flex-shrink:0}
+  .thumb-fallback{width:38px;height:38px;border-radius:7px;border:1px solid var(--line);background:linear-gradient(135deg,#f6f1e7,#eae2d3);color:var(--gold-deep);display:inline-flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;letter-spacing:.04em;flex-shrink:0}
   .top3-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:16px}
   @media(max-width:860px){.top3-grid{grid-template-columns:1fr}}
   .top3-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;box-shadow:var(--shadow);display:flex;flex-direction:column}
@@ -513,7 +514,7 @@ function renderAll() {
     <thead><tr><th>Anuncio</th><th class="num">Inversión</th><th class="num">Compras</th><th class="num">CPA</th><th class="num">ROAS</th></tr></thead>
     <tbody>${mAds.map(a => {
       const th = (META.ad_thumbs || {})[a.id];
-      return `<tr><td><div class="ad-cell">${th?`<img class="thumb" src="${th}" alt="">`:''}<strong>${a.k}</strong></div></td><td class="num">${fmtARS(a.sp)}</td><td class="num"><strong>${a.p}</strong></td><td class="num">${a.cpa?fmtARS(a.cpa):'—'}</td><td class="num"><span class="tag gold">${fmtNum(a.roas,2)}×</span></td></tr>`;
+      return `<tr><td><div class="ad-cell">${thumbHtml(th, 'AD')}<strong>${a.k}</strong></div></td><td class="num">${fmtARS(a.sp)}</td><td class="num"><strong>${a.p}</strong></td><td class="num">${a.cpa?fmtARS(a.cpa):'—'}</td><td class="num"><span class="tag gold">${fmtNum(a.roas,2)}×</span></td></tr>`;
     }).join('')}</tbody>
   `;
 
@@ -674,6 +675,12 @@ function renderProfitability(s, e, cs, ce, cmpOn, bC, bP, mAds, gProd) {
   ` : '<tbody><tr><td style="padding:14px;color:var(--muted)">Sin alertas de stock crítico.</td></tr></tbody>';
 }
 
+function thumbHtml(src, lbl = 'IG') {
+  const fb = `<span class="thumb-fallback" title="Miniatura expirada o sin vista previa">${lbl}</span>`;
+  if (!src) return fb;
+  return `<img class="thumb" src="${src}" alt="" loading="lazy" onerror="this.outerHTML='<span class=&quot;thumb-fallback&quot; title=&quot;Miniatura expirada&quot;>${lbl}</span>'">`;
+}
+
 function renderOrganic(s, e) {
   const allMedia = (P.organic.instagram.media || []);
   const inRange = allMedia.filter(m => m.d >= s && m.d <= e);
@@ -683,7 +690,7 @@ function renderOrganic(s, e) {
   document.getElementById('ig-top3').innerHTML = top3.length ? top3.map((m, i) => `
     <div class="top3-card">
       <a class="top3-img-wrap" href="${m.permalink||'#'}" target="_blank" rel="noopener">
-        ${m.thumb ? `<img src="${m.thumb}" alt="">` : ''}
+        ${m.thumb ? `<img src="${m.thumb}" alt="" loading="lazy" onerror="this.style.display='none'">` : ''}
         <span class="top3-rank">#${i+1} · ${m.type}</span>
       </a>
       <div class="top3-body">
@@ -708,7 +715,7 @@ function renderOrganic(s, e) {
       <tr>
         <td>
           <div class="ad-cell">
-            ${m.thumb ? `<a href="${m.permalink||'#'}" target="_blank" rel="noopener"><img class="thumb" src="${m.thumb}" alt=""></a>` : ''}
+            <a href="${m.permalink||'#'}" target="_blank" rel="noopener">${thumbHtml(m.thumb, 'IG')}</a>
             <span>${(m.caption||'(Sin texto)').slice(0,60)}${(m.caption||'').length>60?'...':''}</span>
           </div>
         </td>
@@ -735,7 +742,7 @@ function renderOrganic(s, e) {
     <thead><tr><th>Historia</th><th>Fecha</th><th class="num">Alcance</th><th class="num">Visualiz.</th><th class="num">Resp.</th><th class="num">Comp.</th></tr></thead>
     <tbody>${list.map(x => `
       <tr>
-        <td><div class="ad-cell">${x.thumb?`<img class="thumb" src="${x.thumb}" alt="">`:''}<span>${x.caption||'<em style="color:var(--muted)">Sin texto</em>'}</span></div></td>
+        <td><div class="ad-cell">${thumbHtml(x.thumb, 'IG')}<span>${x.caption||'<em style="color:var(--muted)">Sin texto</em>'}</span></div></td>
         <td style="white-space:nowrap">${x.ts||x.d}</td>
         <td class="num">${fmtNum(x.reach)}</td>
         <td class="num"><strong>${fmtNum(x.views)}</strong></td>
