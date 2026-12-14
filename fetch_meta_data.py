@@ -4,6 +4,7 @@ import argparse
 import io
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,17 +28,36 @@ def load_env(env_path: Path) -> None:
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
 
+def _http_get_json(url: str, label: str, attempts: int = 3) -> dict:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    delays = (3, 7, 12)
+    last_exc: Exception | None = None
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            # Reintentar en 429 / 5xx / errores transitorios de Meta
+            if exc.code in (429, 500, 502, 503, 504) and i < attempts - 1:
+                time.sleep(delays[i])
+                last_exc = RuntimeError(f"HTTP {exc.code} en {label}: {body}")
+                continue
+            raise RuntimeError(f"HTTP {exc.code} en {label}: {body}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if i < attempts - 1:
+                time.sleep(delays[i])
+                continue
+            raise RuntimeError(f"Error de red en {label}: {exc}") from exc
+    raise RuntimeError(f"Falló {label}: {last_exc}")
+
+
 def graph_get(endpoint: str, token: str, version: str, params: dict | None = None) -> dict:
     query = dict(params or {})
     query["access_token"] = token
     url = f"https://graph.facebook.com/{version}/{endpoint.lstrip('/')}?{urllib.parse.urlencode(query)}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} en {endpoint}: {body}") from exc
+    return _http_get_json(url, endpoint)
 
 
 def graph_get_all(endpoint: str, token: str, version: str, params: dict | None = None, max_pages: int = 25) -> list:
@@ -47,9 +67,7 @@ def graph_get_all(endpoint: str, token: str, version: str, params: dict | None =
     pages = 1
     next_url = (res.get("paging") or {}).get("next")
     while next_url and pages < max_pages:
-        req = urllib.request.Request(next_url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
+        res = _http_get_json(next_url, f"{endpoint} (page {pages + 1})")
         data.extend(res.get("data", []))
         next_url = (res.get("paging") or {}).get("next")
         pages += 1

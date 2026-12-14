@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -25,14 +26,26 @@ def load_env(env_path: Path) -> None:
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
 
-def fetch_sheet_csv(sheet_id: str, tab_name: str) -> list[dict]:
+def fetch_sheet_csv(sheet_id: str, tab_name: str, attempts: int = 3) -> list[dict]:
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?" + urllib.parse.urlencode({"tqx": "out:csv", "sheet": tab_name})
     req = urllib.request.Request(url, headers={"User-Agent": "PietraDashboard/2.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            text = resp.read().decode("utf-8-sig")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Error HTTP {exc.code} leyendo pestaña '{tab_name}'") from exc
+    delays = (3, 7, 12)
+    text = ""
+    for i in range(attempts):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read().decode("utf-8-sig")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and i < attempts - 1:
+                time.sleep(delays[i])
+                continue
+            raise RuntimeError(f"Error HTTP {exc.code} leyendo pestaña '{tab_name}'") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if i < attempts - 1:
+                time.sleep(delays[i])
+                continue
+            raise RuntimeError(f"Error de red leyendo pestaña '{tab_name}': {exc}") from exc
     if text.lstrip().startswith("<!DOCTYPE html"):
         raise RuntimeError(f"El Sheet devolvió HTML de login en '{tab_name}'. Verificá acceso Lector.")
     return list(csv.DictReader(io.StringIO(text)))

@@ -5,7 +5,9 @@ import io
 import json
 import os
 import re
+import time
 import unicodedata
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -45,8 +47,19 @@ def main() -> None:
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
     print(f"Descargando planilla de Rentabilidad ({sheet_id})...")
     req = urllib.request.Request(url, headers={"User-Agent": "PietraDashboard/2.0"})
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        text = resp.read().decode("utf-8-sig")
+    text = ""
+    for i, delay in enumerate((3, 7, 12)):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                text = resp.read().decode("utf-8-sig")
+            break
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code not in (429, 500, 502, 503, 504):
+                raise
+            if i < 2:
+                time.sleep(delay)
+                continue
+            raise
 
     lines = list(csv.reader(io.StringIO(text)))
     # Buscar fila de encabezados ("Código" y "Producto")
