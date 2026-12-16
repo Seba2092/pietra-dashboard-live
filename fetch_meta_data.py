@@ -28,26 +28,47 @@ def load_env(env_path: Path) -> None:
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
 
-def _http_get_json(url: str, label: str, attempts: int = 3) -> dict:
+def _is_retryable_meta_error(http_code: int, body: str) -> bool:
+    if http_code in (429, 500, 502, 503, 504):
+        return True
+    if http_code == 400:
+        try:
+            err = (json.loads(body) or {}).get("error") or {}
+        except Exception:
+            err = {}
+        if err.get("is_transient") is True:
+            return True
+        if err.get("code") in (1, 2, 4, 17, 32, 613, 80004):
+            return True
+        msg = (err.get("message") or "").lower()
+        if "reduce the amount of data" in msg or "temporarily unavailable" in msg:
+            return True
+    return False
+
+
+def _http_get_json(url: str, label: str, attempts: int = 4) -> dict:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    delays = (3, 7, 12)
+    delays = (5, 12, 25)
     last_exc: Exception | None = None
     for i in range(attempts):
         try:
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with urllib.request.urlopen(req, timeout=45) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            # Reintentar en 429 / 5xx / errores transitorios de Meta
-            if exc.code in (429, 500, 502, 503, 504) and i < attempts - 1:
-                time.sleep(delays[i])
+            if _is_retryable_meta_error(exc.code, body) and i < attempts - 1:
+                wait_s = delays[min(i, len(delays) - 1)]
+                print(f"    [retry {i + 1}/{attempts - 1}] HTTP {exc.code} en {label}, reintentando en {wait_s}s...")
+                time.sleep(wait_s)
                 last_exc = RuntimeError(f"HTTP {exc.code} en {label}: {body}")
                 continue
             raise RuntimeError(f"HTTP {exc.code} en {label}: {body}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_exc = exc
             if i < attempts - 1:
-                time.sleep(delays[i])
+                wait_s = delays[min(i, len(delays) - 1)]
+                print(f"    [retry {i + 1}/{attempts - 1}] Error de red en {label} ({exc}), reintentando en {wait_s}s...")
+                time.sleep(wait_s)
                 continue
             raise RuntimeError(f"Error de red en {label}: {exc}") from exc
     raise RuntimeError(f"Falló {label}: {last_exc}")
@@ -114,37 +135,91 @@ def compact_row(row: dict, extra_key: str | None = None) -> dict:
     return out
 
 
+def date_chunks(since: str, until: str, chunk_days: int = 30) -> list[tuple[str, str]]:
+    """Divide [since, until] en bloques inclusivos de hasta chunk_days días."""
+    d_start = datetime.strptime(since, "%Y-%m-%d").date()
+    d_end = datetime.strptime(until, "%Y-%m-%d").date()
+    chunks: list[tuple[str, str]] = []
+    cur = d_start
+    while cur <= d_end:
+        nxt = min(d_end, cur + timedelta(days=chunk_days - 1))
+        chunks.append((cur.isoformat(), nxt.isoformat()))
+        cur = nxt + timedelta(days=1)
+    return chunks
+
+
+def fetch_insights_chunked(
+    token: str,
+    version: str,
+    since: str,
+    until: str,
+    extra_params: dict,
+    label: str,
+    chunk_days: int = 30,
+) -> list:
+    """Consulta Meta Insights en bloques de 30 días con subdivisión automática ante límite de payload."""
+    rows: list = []
+    for c_since, c_until in date_chunks(since, until, chunk_days):
+        params = dict(extra_params)
+        params["time_range"] = json.dumps({"since": c_since, "until": c_until})
+        try:
+            rows.extend(graph_get_all(f"{AD_ACCOUNT_ID}/insights", token, version, params))
+        except RuntimeError as exc:
+            span = (datetime.strptime(c_until, "%Y-%m-%d").date() - datetime.strptime(c_since, "%Y-%m-%d").date()).days + 1
+            msg = str(exc).lower()
+            if span > 7 and ("reduce the amount of data" in msg or "http 500" in msg or "http 504" in msg):
+                half = max(7, span // 2)
+                print(f"    [chunk-split] {label} ({c_since}..{c_until}) dividido en bloques de {half}d...")
+                rows.extend(fetch_insights_chunked(token, version, c_since, c_until, extra_params, label, chunk_days=half))
+            else:
+                raise
+    return rows
+
+
 def fetch_daily_series(token: str, version: str, since: str, until: str) -> dict:
     tr = json.dumps({"since": since, "until": until})
     f_full = "spend,impressions,inline_link_clicks,actions,action_values"
 
-    print(f"  - Cuenta diaria ({since}..{until})...")
-    acct_rows = graph_get_all(
-        f"{AD_ACCOUNT_ID}/insights", token, version,
-        {"time_range": tr, "time_increment": 1, "fields": f_full, "limit": 200},
+    print(f"  - Cuenta diaria ({since}..{until}, bloques de 30d)...")
+    acct_rows = fetch_insights_chunked(
+        token, version, since, until,
+        {"time_increment": 1, "fields": f_full, "limit": 200},
+        label="cuenta diaria",
     )
     daily_account = sorted([compact_row(r) for r in acct_rows], key=lambda x: x["d"])
 
-    print("  - Campañas diarias...")
-    camp_rows = graph_get_all(
-        f"{AD_ACCOUNT_ID}/insights", token, version,
-        {"time_range": tr, "time_increment": 1, "level": "campaign", "fields": f"campaign_name,{f_full}", "limit": 500},
+    print("  - Campañas diarias (bloques de 30d)...")
+    camp_rows = fetch_insights_chunked(
+        token, version, since, until,
+        {"time_increment": 1, "level": "campaign", "fields": f"campaign_name,{f_full}", "limit": 500},
+        label="campañas diarias",
     )
-    daily_campaigns = [compact_row(r, "campaign_name") for r in camp_rows if sf(r.get("spend")) > 0]
+    daily_campaigns = sorted(
+        [compact_row(r, "campaign_name") for r in camp_rows if sf(r.get("spend")) > 0],
+        key=lambda x: (x["d"], x.get("k", "")),
+    )
 
-    print("  - Anuncios diarios...")
-    ad_rows = graph_get_all(
-        f"{AD_ACCOUNT_ID}/insights", token, version,
-        {"time_range": tr, "time_increment": 1, "level": "ad", "fields": f"ad_id,ad_name,{f_full}", "limit": 500},
+    print("  - Anuncios diarios (bloques de 30d)...")
+    ad_rows = fetch_insights_chunked(
+        token, version, since, until,
+        {"time_increment": 1, "level": "ad", "fields": f"ad_id,ad_name,{f_full}", "limit": 500},
+        label="anuncios diarios",
     )
-    daily_ads = [compact_row(r, "ad_name") for r in ad_rows if sf(r.get("spend")) > 0]
+    daily_ads = sorted(
+        [compact_row(r, "ad_name") for r in ad_rows if sf(r.get("spend")) > 0],
+        key=lambda x: (x["d"], x.get("id", "")),
+    )
 
-    print("  - Edad diaria...")
-    age_rows = graph_get_all(
-        f"{AD_ACCOUNT_ID}/insights", token, version,
-        {"time_range": tr, "time_increment": 1, "breakdowns": "age", "fields": f_full, "limit": 500},
+    print("  - Edad diaria (bloques de 30d)...")
+    age_rows = fetch_insights_chunked(
+        token, version, since, until,
+        {"time_increment": 1, "breakdowns": "age", "fields": f_full, "limit": 500},
+        label="edad diaria",
     )
-    daily_age = [compact_row(r, "age") for r in age_rows if sf(r.get("spend")) > 0]
+    daily_age = sorted(
+        [compact_row(r, "age") for r in age_rows if sf(r.get("spend")) > 0],
+        key=lambda x: (x["d"], x.get("k", "")),
+    )
 
     print("  - Regiones (resumen período)...")
     reg_rows = graph_get_all(
